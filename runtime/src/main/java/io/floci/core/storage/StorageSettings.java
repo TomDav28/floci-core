@@ -53,6 +53,15 @@ public interface StorageSettings {
         return Optional.empty();
     }
 
+    /**
+     * {@code storage.memory.load-on-start}: whether a {@code memory} store starts from the file a file-backed mode
+     * left at its path under {@link #persistentPath()}. The store reads that file once, when it opens, and never
+     * writes it. False by default: a memory store starts empty.
+     */
+    default boolean memoryLoadOnStart() {
+        return false;
+    }
+
     /** {@code storage.wal.compaction-interval-ms}: how often, in milliseconds, a WAL store compacts. */
     long walCompactionIntervalMs();
 

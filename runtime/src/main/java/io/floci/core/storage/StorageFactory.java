@@ -57,7 +57,8 @@ import java.util.function.Supplier;
  *
  * <p><b>Files</b>, under {@link StorageSettings#persistentPath()}, for a store named {@code <name>.json}:
  * <ul>
- *   <li>{@code memory}: none.</li>
+ *   <li>{@code memory}: none. With {@link StorageSettings#memoryLoadOnStart()}, {@code <name>.json} is read once,
+ *   when the store opens, and never written.</li>
  *   <li>{@code persistent}: {@code <name>.json}, rewritten on every change.</li>
  *   <li>{@code hybrid}: {@code <name>.json}, rewritten on the service's flush interval.</li>
  *   <li>{@code wal}: the snapshot {@code <name>-snapshot.json} and the log {@code <name>.wal}, compacted on
@@ -576,7 +577,9 @@ public class StorageFactory {
         Path file = file(fileName);
         LOG.debugv("Creating {0} storage for service {1} (file: {2})", mode, service, file);
         StorageBackend<String, V> backend = switch (mode) {
-            case StorageSettings.MEMORY -> new InMemoryStorage<>();
+            case StorageSettings.MEMORY -> settings.memoryLoadOnStart()
+                    ? new InMemoryStorage<>(file, typeReference)
+                    : new InMemoryStorage<>();
             case StorageSettings.PERSISTENT -> {
                 lockDataDirectory();
                 yield new PersistentStorage<>(file, typeReference);
