@@ -3,8 +3,12 @@ package io.floci.core.storage;
 import org.jboss.logging.Logger;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.DeserializationFeature;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,7 +20,7 @@ import java.util.function.Predicate;
 
 /**
  * Thread-safe in-memory storage backed by ConcurrentHashMap.
- * No persistence — data is lost on shutdown unless explicitly flushed.
+ * Runtime changes stay in memory and are lost on shutdown.
  *
  * <p>A store given a seed file loads that file once, when it is loaded, and never writes it: it starts from state a
  * file-backed mode left there (a pre-provisioned image, say) and then keeps every change in memory only.
@@ -28,6 +32,7 @@ public class InMemoryStorage<K, V> implements StorageBackend<K, V> {
     private volatile ConcurrentHashMap<K, V> store = new ConcurrentHashMap<>();
     private final Path seedFile;
     private final TypeReference<Map<K, V>> seedType;
+    private boolean seedLoaded;
 
     public InMemoryStorage() {
         this(null, null);
@@ -92,21 +97,49 @@ public class InMemoryStorage<K, V> implements StorageBackend<K, V> {
     }
 
     /**
-     * Loads the seed file, if this store has one and it exists. A seed that cannot be read fails the load rather
-     * than leaving the store empty: an emulator that silently started without its pre-provisioned state would serve
-     * requests against resources that are not there. The file is left as it is.
+     * Initializes the store from its optional seed file. A missing seed completes initialization with no entries.
+     * An unreadable or invalid seed fails the load without changing the store, so initialization can be retried.
      */
     @Override
     public synchronized void load() {
-        if (seedFile == null || !Files.exists(seedFile)) {
+        if (seedFile == null || seedLoaded) {
             return;
         }
+
+        Map<K, V> data;
         try {
-            Map<K, V> data = StorageJson.mapper().readValue(seedFile.toFile(), seedType);
-            store.putAll(data);
-            LOG.infov("Loaded {0} entries from {1} into memory", data.size(), seedFile);
-        } catch (JacksonException e) {
+            data = readSeed();
+        } catch (IOException | JacksonException e) {
             throw new StorageException("Failed to load seed file " + seedFile, e);
+        }
+        if (data == null) {
+            throw new StorageException("Expected a JSON object in seed file " + seedFile);
+        }
+        if (!data.isEmpty()) {
+            ConcurrentHashMap<K, V> candidate = new ConcurrentHashMap<>(store);
+            for (Map.Entry<K, V> entry : data.entrySet()) {
+                if (entry.getKey() == null || entry.getValue() == null) {
+                    throw new StorageException("Null entry for key " + entry.getKey() + " in seed file " + seedFile);
+                }
+                candidate.put(entry.getKey(), entry.getValue());
+            }
+            store = candidate;
+            LOG.infov("Loaded {0} entries from {1} into memory", data.size(), seedFile);
+        }
+        seedLoaded = true;
+    }
+
+    private Map<K, V> readSeed() throws IOException {
+        InputStream input;
+        try {
+            input = Files.newInputStream(seedFile);
+        } catch (NoSuchFileException e) {
+            return Map.of();
+        }
+        try (input) {
+            return StorageJson.mapper().readerFor(seedType)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readValue(input);
         }
     }
 

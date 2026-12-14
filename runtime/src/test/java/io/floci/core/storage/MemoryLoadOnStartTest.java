@@ -2,13 +2,19 @@ package io.floci.core.storage;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.core.type.TypeReference;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -16,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** {@link StorageSettings#memoryLoadOnStart()}: a memory store that starts from a file-backed mode's file. */
 class MemoryLoadOnStartTest {
@@ -38,7 +46,7 @@ class MemoryLoadOnStartTest {
         StorageFactory factory = new StorageFactory(loadOnStart(TestStorageSettings.of("memory", tempDir)));
         try {
             StorageBackend<String, String> store = factory.create("svc", "scoped-records.json", TYPE);
-            // Callers that skip defensive copies for memory stores should still do so.
+            // Preserve type checks used by callers that skip defensive copies for memory stores.
             assertInstanceOf(InMemoryStorage.class, store);
             assertEquals("default account", store.get("000000000000/account-record").orElseThrow());
             assertEquals("default Region", store.get("000000000000/us-east-1/regional").orElseThrow());
@@ -66,26 +74,93 @@ class MemoryLoadOnStartTest {
     }
 
     @Test
-    void aMissingFileStartsEmpty() {
+    void aMissingFileStartsEmptyAndIsNotLoadedLater() throws IOException {
+        Path seed = tempDir.resolve("svc.json");
         StorageFactory factory = new StorageFactory(loadOnStart(TestStorageSettings.of("memory", tempDir)));
         try {
-            assertTrue(factory.create("svc", "svc.json", TYPE).isEmpty());
+            StorageBackend<String, String> store = factory.create("svc", "svc.json", TYPE);
+            assertTrue(store.isEmpty());
+
+            Files.writeString(seed, "{\"queue\":\"baked\"}");
+            store.load();
+
+            assertTrue(store.isEmpty());
         } finally {
             factory.shutdownAll();
         }
     }
 
     @Test
-    void anUnreadableFileFailsTheLoadAndIsLeftInPlace() throws IOException {
-        Files.writeString(tempDir.resolve("svc.json"), "not json");
+    void anInaccessibleSeedDirectoryFailsTheLoad() throws IOException {
+        assumeTrue(tempDir.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        Path directory = Files.createDirectory(tempDir.resolve("seed"));
+        Path seed = Files.writeString(directory.resolve("svc.json"), "{\"queue\":\"baked\"}");
+        Set<PosixFilePermission> original = Files.getPosixFilePermissions(directory);
 
+        InMemoryStorage<String, String> store = new InMemoryStorage<>(seed, TYPE);
+        try {
+            Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("r--------"));
+            assumeFalse(Files.isReadable(seed), "The test process can bypass directory permissions");
+
+            StorageException failure = assertThrows(StorageException.class, store::load);
+            assertInstanceOf(AccessDeniedException.class, failure.getCause());
+            assertTrue(failure.getMessage().contains(seed.toString()));
+        } finally {
+            Files.setPosixFilePermissions(directory, original);
+        }
+
+        store.load();
+        assertEquals("baked", store.get("queue").orElseThrow());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"not json", "{\"queue\":\"baked\"} {}", "{\"queue\":\"baked\"} junk"})
+    void malformedSeedFailsTheLoadAndIsLeftInPlace(String json) throws IOException {
+        Path seed = Files.writeString(tempDir.resolve("svc.json"), json);
         StorageFactory factory = new StorageFactory(loadOnStart(TestStorageSettings.of("memory", tempDir)));
         try {
-            assertThrows(StorageException.class, () -> factory.create("svc", "svc.json", TYPE));
+            StorageException failure = assertThrows(StorageException.class, () -> factory.create("svc", "svc.json", TYPE));
+            assertTrue(failure.getMessage().contains(seed.toString()));
         } finally {
             factory.shutdownAll();
         }
-        assertEquals("not json", Files.readString(tempDir.resolve("svc.json")));
+        assertEquals(json, Files.readString(seed));
+    }
+
+    @Test
+    void aSecondLoadPreservesRuntimeUpdatesAndDeletes() throws IOException {
+        Files.writeString(tempDir.resolve("svc.json"), "{\"updated\":\"baked\",\"deleted\":\"baked\"}");
+        StorageFactory factory = new StorageFactory(loadOnStart(TestStorageSettings.of("memory", tempDir)));
+        try {
+            StorageBackend<String, String> store = factory.create("svc", "svc.json", TYPE);
+            store.put("updated", "runtime");
+            store.delete("deleted");
+
+            store.load();
+
+            assertEquals("runtime", store.get("updated").orElseThrow());
+            assertTrue(store.get("deleted").isEmpty());
+        } finally {
+            factory.shutdownAll();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "{\"valid\":\"baked\",\"invalid\":null}"})
+    void aNullSeedFailsWithoutApplyingAnyEntriesAndCanBeRetried(String json) throws IOException {
+        Path seed = Files.writeString(tempDir.resolve("svc.json"), json);
+        InMemoryStorage<String, String> store = new InMemoryStorage<>(seed, TYPE);
+        store.put("existing", "runtime");
+
+        StorageException failure = assertThrows(StorageException.class, store::load);
+        assertTrue(failure.getMessage().contains(seed.toString()));
+        assertEquals(Set.of("existing"), store.keys());
+
+        Files.writeString(seed, "{\"queue\":\"baked\"}");
+        store.load();
+
+        assertEquals("baked", store.get("queue").orElseThrow());
+        assertEquals("runtime", store.get("existing").orElseThrow());
     }
 
     private static StorageSettings loadOnStart(StorageSettings settings) {
