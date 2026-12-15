@@ -637,8 +637,9 @@ public class StorageFactory {
         } else if (backend instanceof WalStorage<?, ?> wal) {
             walBackends.add(wal);
         }
+        boolean unseededMemory = backend instanceof InMemoryStorage<?, ?> memory && !memory.hasSeedFile();
         List<Path> files = backend instanceof WalStorage<?, ?> wal ? wal.files()
-                : backend instanceof InMemoryStorage<?, ?> && opener != REGISTERED ? List.of() : List.of(path);
+                : unseededMemory && opener != REGISTERED ? List.of() : List.of(path);
         storesByPath.put(path, new Store(view, opener, label, files));
     }
 

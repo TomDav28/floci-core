@@ -44,6 +44,10 @@ public class InMemoryStorage<K, V> implements StorageBackend<K, V> {
         this.seedType = seedType;
     }
 
+    boolean hasSeedFile() {
+        return seedFile != null;
+    }
+
     @Override
     public synchronized void put(K key, V value) {
         store.put(key, value);

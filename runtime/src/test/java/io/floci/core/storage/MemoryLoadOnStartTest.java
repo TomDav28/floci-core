@@ -8,6 +8,7 @@ import tools.jackson.core.type.TypeReference;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,6 +19,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -59,6 +61,37 @@ class MemoryLoadOnStartTest {
         }
 
         assertArrayEquals(baked, Files.readAllBytes(seed));
+    }
+
+    @Test
+    void resetClearsRuntimeStateButPreservesTheSeedForRestart() throws IOException {
+        Path seed = tempDir.resolve("svc.json");
+        byte[] baked = "{\"queue\":\"baked\"}".getBytes(StandardCharsets.UTF_8);
+        Files.write(seed, baked);
+        Path unopened = Files.writeString(tempDir.resolve("unopened.json"), "{\"queue\":\"stale\"}");
+        StorageSettings settings = loadOnStart(TestStorageSettings.of("memory", tempDir));
+
+        StorageFactory factory = new StorageFactory(settings);
+        try {
+            StorageBackend<String, String> store = factory.create("svc", "svc.json", TYPE);
+            assertEquals("baked", store.get("queue").orElseThrow());
+            store.put("queue", "runtime");
+
+            factory.clearAll(Set.of());
+
+            assertTrue(store.isEmpty());
+            assertFalse(Files.exists(unopened));
+            assertArrayEquals(baked, Files.readAllBytes(seed));
+        } finally {
+            factory.shutdownAll();
+        }
+
+        StorageFactory restarted = new StorageFactory(settings);
+        try {
+            assertEquals("baked", restarted.create("svc", "svc.json", TYPE).get("queue").orElseThrow());
+        } finally {
+            restarted.shutdownAll();
+        }
     }
 
     @Test
